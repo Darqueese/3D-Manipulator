@@ -1,0 +1,432 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Prompt-driven 3D Manipulator</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    body { margin:0; font-family: Inter, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial; background:#0f1724; color:#e6eef8; }
+    .app { display:flex; height:100vh; }
+    #sidebar { width:360px; padding:18px; box-sizing:border-box; background:linear-gradient(180deg,#071027, #092033); border-right:1px solid rgba(255,255,255,0.03); }
+    #canvas-wrap { flex:1; position:relative; }
+    input, button, textarea { font-family:inherit; }
+    .prompt { display:flex; gap:8px; margin-bottom:12px; }
+    .prompt input { flex:1; padding:10px; border-radius:8px; border:1px solid rgba(255,255,255,0.06); background:rgba(255,255,255,0.02); color:inherit; }
+    .prompt button { padding:10px 14px; border-radius:8px; border:none; background:#0ea5a4; color:#022; cursor:pointer; font-weight:600; }
+    .log { max-height:40vh; overflow:auto; padding:8px; border-radius:8px; background:rgba(255,255,255,0.02); border:1px solid rgba(255,255,255,0.03); font-size:13px; }
+    .controls { margin-top:12px; display:flex; gap:8px; flex-wrap:wrap; }
+    .controls button { padding:8px 10px; border-radius:6px; border:none; background:#1f2937; color:#e6eef8; cursor:pointer; }
+    .objects { margin-top:12px; font-size:13px; }
+    .objects ul { padding-left:18px; }
+    .hint { margin-top:12px; font-size:13px; color:#9fb0c7; }
+    canvas { display:block; }
+    footer { position:absolute; left:12px; bottom:12px; color:#9fb0c7; font-size:13px; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div id="sidebar">
+      <h2>Iso AI — Prompt 3D</h2>
+      <div class="prompt">
+        <input id="promptInput" placeholder="Try: 'add cube at 0 1 0' or 'rotate cube 45 y'" />
+        <button id="runBtn">Run</button>
+      </div>
+
+      <div class="controls">
+        <button id="resetBtn">Reset Scene</button>
+        <button id="undoBtn">Undo</button>
+        <button id="exampleBtn">Examples</button>
+      </div>
+
+      <div class="log" id="log"></div>
+
+      <div class="objects">
+        <strong>Objects</strong>
+        <ul id="objectList"></ul>
+      </div>
+
+      <div class="hint">
+        <strong>Examples:</strong>
+        <div>- add sphere at 1 0.5 -2</div>
+        <div>- add cone at 0 0 0 color red</div>
+        <div>- move cube to 2 1 0</div>
+        <div>- rotate cube 90 x</div>
+        <div>- scale cube 1.2</div>
+        <div>- scale all 0.8</div>
+        <div>- color sphere #00ffcc</div>
+        <div>- delete cone</div>
+        <div>- rename cube advisor-cube</div>
+      </div>
+    </div>
+
+    <div id="canvas-wrap">
+      <canvas id="scene"></canvas>
+      <footer>Prompt → Scene • Try natural-ish commands (parser is simple)</footer>
+    </div>
+  </div>
+
+  <!-- Three.js CDN -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r152/three.min.js"></script>
+  <!-- OrbitControls -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r152/examples/js/controls/OrbitControls.min.js"></script>
+
+  <script>
+  // ---------- Scene setup ----------
+  const canvas = document.getElementById('scene');
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setSize(window.innerWidth - 360, window.innerHeight);
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x071427);
+
+  const camera = new THREE.PerspectiveCamera(50, (window.innerWidth - 360) / window.innerHeight, 0.1, 1000);
+  camera.position.set(3, 3, 6);
+
+  const controls = new THREE.OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+
+  // lights
+  const hemi = new THREE.HemisphereLight(0xffffff, 0x444444, 0.6);
+  scene.add(hemi);
+  const dir = new THREE.DirectionalLight(0xffffff, 0.8);
+  dir.position.set(5, 10, 7);
+  scene.add(dir);
+
+  // grid and ground
+  const grid = new THREE.GridHelper(20, 40, 0x16425b, 0x07202b);
+  scene.add(grid);
+
+  // storage
+  const objects = new Map(); // name -> {mesh, meta}
+  const history = []; // undo stack
+
+  // default object counter
+  const counters = { cube:0, sphere:0, cone:0, cylinder:0 };
+
+  // ---------- Utilities ----------
+  function log(msg) {
+    const el = document.getElementById('log');
+    el.innerHTML = `<div style="padding:6px 0;border-bottom:1px dashed rgba(255,255,255,0.03)">${msg}</div>` + el.innerHTML;
+  }
+
+  function refreshObjectList() {
+    const ul = document.getElementById('objectList');
+    ul.innerHTML = '';
+    for (const [name, v] of objects) {
+      const li = document.createElement('li');
+      li.textContent = name + ` (${v.meta.type})`;
+      ul.appendChild(li);
+    }
+  }
+
+  function pushHistory(action) {
+    history.push(action);
+    if (history.length > 200) history.shift();
+  }
+
+  function undoLast() {
+    const act = history.pop();
+    if (!act) { log('Nothing to undo'); return; }
+    // actions should provide undo()
+    if (typeof act.undo === 'function') {
+      act.undo();
+      refreshObjectList();
+      log(`Undid: ${act.label || 'action'}`);
+    } else {
+      log('Cannot undo that action');
+    }
+  }
+
+  // generate unique name
+  function genName(type) {
+    counters[type] = (counters[type] || 0) + 1;
+    return `${type}-${counters[type]}`;
+  }
+
+  // parse numeric triplet
+  function parseTriplet(tokens, start=0) {
+    const x = parseFloat(tokens[start] || 0);
+    const y = parseFloat(tokens[start+1] || 0);
+    const z = parseFloat(tokens[start+2] || 0);
+    return [x||0, y||0, z||0];
+  }
+
+  // color parsing
+  function parseColor(token) {
+    // Accept hex or simple color words
+    if (!token) return null;
+    if (token.startsWith('#')) return token;
+    // small map
+    const map = { red:'#ef4444', blue:'#3b82f6', green:'#10b981', yellow:'#f59e0b', white:'#ffffff', black:'#000000', cyan:'#06b6d4', purple:'#8b5cf6' };
+    return map[token.toLowerCase()] || null;
+  }
+
+  // ---------- Object creation ----------
+  function createPrimitive(type, opts = {}) {
+    let geom;
+    switch(type) {
+      case 'cube': geom = new THREE.BoxGeometry(1,1,1); break;
+      case 'sphere': geom = new THREE.SphereGeometry(0.6, 32, 24); break;
+      case 'cone': geom = new THREE.ConeGeometry(0.6,1.2,24); break;
+      case 'cylinder': geom = new THREE.CylinderGeometry(0.5,0.5,1,24); break;
+      default: geom = new THREE.BoxGeometry(1,1,1);
+    }
+    const mat = new THREE.MeshStandardMaterial({ color: opts.color || 0x8fb3c8, metalness:0.2, roughness:0.5 });
+    const mesh = new THREE.Mesh(geom, mat);
+    mesh.position.set(...(opts.position || [0, 0.5, 0]));
+    if (opts.name) mesh.name = opts.name;
+    return mesh;
+  }
+
+  function addObject(type, name=null, position=[0,0,0], color=null) {
+    const id = name || genName(type);
+    if (objects.has(id)) {
+      log(`Name "${id}" already exists. Choose another name or delete the existing object.`);
+      return null;
+    }
+    const mesh = createPrimitive(type, { position: [position[0], position[1], position[2]], color: color ? parseInt(color.replace('#','0x')) : undefined });
+    mesh.name = id;
+    scene.add(mesh);
+    objects.set(id, { mesh, meta: { type } });
+
+    // push undo
+    pushHistory({
+      label: `add ${id}`,
+      undo: () => { scene.remove(mesh); objects.delete(id); }
+    });
+
+    log(`Added ${type} named "${id}" at ${position.map(n=>n.toFixed(2)).join(', ')}`);
+    refreshObjectList();
+    return id;
+  }
+
+  function deleteObject(name) {
+    if (!objects.has(name)) { log(`No object named "${name}"`); return; }
+    const { mesh, meta } = objects.get(name);
+    scene.remove(mesh);
+    objects.delete(name);
+    pushHistory({
+      label: `delete ${name}`,
+      undo: () => { scene.add(mesh); objects.set(name, {mesh, meta}); }
+    });
+    log(`Deleted "${name}"`);
+    refreshObjectList();
+  }
+
+  // ---------- Manipulations ----------
+  function moveObject(name, position) {
+    const entry = objects.get(name);
+    if (!entry) { log(`No object named "${name}"`); return; }
+    const oldPos = entry.mesh.position.clone();
+    entry.mesh.position.set(...position);
+    pushHistory({
+      label: `move ${name}`,
+      undo: () => { entry.mesh.position.copy(oldPos); }
+    });
+    log(`Moved "${name}" to ${position.map(n=>n.toFixed(2)).join(', ')}`);
+  }
+
+  function rotateObject(name, degrees, axis='y') {
+    const entry = objects.get(name);
+    if (!entry) { log(`No object named "${name}"`); return; }
+    const rad = degrees * Math.PI / 180;
+    const oldRot = entry.mesh.rotation.clone();
+    if (axis === 'x') entry.mesh.rotation.x += rad;
+    else if (axis === 'y') entry.mesh.rotation.y += rad;
+    else if (axis === 'z') entry.mesh.rotation.z += rad;
+    pushHistory({
+      label: `rotate ${name}`,
+      undo: () => { entry.mesh.rotation.copy(oldRot); }
+    });
+    log(`Rotated "${name}" ${degrees}° around ${axis}`);
+  }
+
+  function scaleObject(name, factor) {
+    const entry = objects.get(name);
+    if (!entry) { log(`No object named "${name}"`); return; }
+    const oldScale = entry.mesh.scale.clone();
+    entry.mesh.scale.multiplyScalar(factor);
+    pushHistory({
+      label: `scale ${name}`,
+      undo: () => { entry.mesh.scale.copy(oldScale); }
+    });
+    log(`Scaled "${name}" by ${factor}`);
+  }
+
+  function colorObject(name, colorToken) {
+    const entry = objects.get(name);
+    if (!entry) { log(`No object named "${name}"`); return; }
+    const colorHex = colorToken.startsWith('#') ? colorToken : parseColor(colorToken);
+    if (!colorHex) { log(`Unknown color "${colorToken}"`); return; }
+    const oldColor = entry.mesh.material.color.getHex();
+    entry.mesh.material.color.set(colorHex);
+    pushHistory({
+      label: `color ${name}`,
+      undo: () => { entry.mesh.material.color.setHex(oldColor); }
+    });
+    log(`Colored "${name}" ${colorHex}`);
+  }
+
+  function renameObject(oldName, newName) {
+    if (!objects.has(oldName)) { log(`No object named "${oldName}"`); return; }
+    if (objects.has(newName)) { log(`Name "${newName}" already in use`); return; }
+    const entry = objects.get(oldName);
+    objects.delete(oldName);
+    entry.mesh.name = newName;
+    objects.set(newName, entry);
+    pushHistory({
+      label: `rename ${oldName}→${newName}`,
+      undo: () => {
+        const v = objects.get(newName);
+        objects.delete(newName);
+        v.mesh.name = oldName;
+        objects.set(oldName, v);
+      }
+    });
+    log(`Renamed "${oldName}" to "${newName}"`);
+    refreshObjectList();
+  }
+
+  // apply to all objects
+  function scaleAll(factor) {
+    const snapshot = [];
+    for (const [name, v] of objects) {
+      snapshot.push({name, s: v.mesh.scale.clone()});
+      v.mesh.scale.multiplyScalar(factor);
+    }
+    pushHistory({
+      label: `scale all ${factor}`,
+      undo: () => {
+        for (const snap of snapshot) {
+          const v = objects.get(snap.name);
+          if (v) v.mesh.scale.copy(snap.s);
+        }
+      }
+    });
+    log(`Scaled all objects by ${factor}`);
+  }
+
+  // ---------- Simple Prompt Parser ----------
+  function runPrompt(text) {
+    // naive tokenization
+    const tokens = text.trim().split(/\s+/);
+    if (tokens.length === 0) return;
+
+    const cmd = tokens[0].toLowerCase();
+
+    // helper to find object by type if name not provided
+    function findByType(type) {
+      for (const [name, v] of objects) {
+        if (v.meta.type === type) return name;
+      }
+      return null;
+    }
+
+    try {
+      if (cmd === 'add') {
+        // add <type> [at x y z] [color <color>] [name <name>]
+        const type = (tokens[1] || 'cube').toLowerCase();
+        let pos = [0, 0.5, 0]; // default (y at 0.5 so sits on grid)
+        let color = null;
+        let name = null;
+        const atIndex = tokens.indexOf('at');
+        if (atIndex !== -1) pos = parseTriplet(tokens, atIndex+1);
+        const colorIndex = tokens.indexOf('color');
+        if (colorIndex !== -1) color = tokens[colorIndex+1];
+        const nameIndex = tokens.indexOf('name');
+        if (nameIndex !== -1) name = tokens[nameIndex+1];
+        addObject(type, name, [pos[0], pos[1], pos[2]], color);
+      } else if (cmd === 'move' || cmd === 'translate') {
+        // move <name|type> to x y z   OR move <name> by x y z
+        const target = tokens[1];
+        const toIndex = tokens.indexOf('to');
+        const byIndex = tokens.indexOf('by');
+        let pos;
+        if (toIndex !== -1) pos = parseTriplet(tokens, toIndex+1);
+        else if (byIndex !== -1) {
+          const delta = parseTriplet(tokens, byIndex+1);
+          const resolved = objects.get(target) ? objects.get(target).mesh.position.clone() : null;
+          if (!resolved) {
+            const guessed = findByType(target);
+            if (guessed) resolved = objects.get(guessed).mesh.position.clone();
+          }
+          if (!resolved) { log(`No object "${target}"`); return; }
+          pos = [resolved.x + delta[0], resolved.y + delta[1], resolved.z + delta[2]];
+        } else {
+          // try 'move cube 1 2 3'
+          if (tokens.length >= 4 && !isNaN(tokens[2])) {
+            pos = parseTriplet(tokens, 2);
+          } else { log('Invalid move command'); return; }
+        }
+        // resolve name
+        let name = target;
+        if (!objects.has(name)) {
+          const byType = findByType(target);
+          if (byType) name = byType;
+        }
+        moveObject(name, pos);
+      } else if (cmd === 'rotate') {
+        // rotate <name|type> <degrees> [axis]
+        const target = tokens[1];
+        const degrees = parseFloat(tokens[2] || 0);
+        const axis = (tokens[3] || 'y').toLowerCase();
+        let name = target;
+        if (!objects.has(name)) {
+          const byType = findByType(target);
+          if (byType) name = byType;
+        }
+        rotateObject(name, degrees, axis);
+      } else if (cmd === 'scale') {
+        // scale <name|all> <factor>
+        const target = tokens[1];
+        const factor = parseFloat(tokens[2] || 1);
+        if (target === 'all') scaleAll(factor);
+        else {
+          let name = target;
+          if (!objects.has(name)) {
+            const byType = findByType(target);
+            if (byType) name = byType;
+          }
+          scaleObject(name, factor);
+        }
+      } else if (cmd === 'color') {
+        // color <name|type> <color>
+        const target = tokens[1];
+        const colorToken = tokens[2];
+        let name = target;
+        if (!objects.has(name)) {
+          const byType = findByType(target);
+          if (byType) name = byType;
+        }
+        colorObject(name, colorToken);
+      } else if (cmd === 'delete' || cmd === 'remove') {
+        // delete <name|type>
+        let target = tokens[1];
+        if (!objects.has(target)) {
+          const byType = findByType(target);
+          if (byType) target = byType;
+        }
+        deleteObject(target);
+      } else if (cmd === 'rename') {
+        // rename <old> <new>
+        const oldName = tokens[1];
+        const newName = tokens[2];
+        renameObject(oldName, newName);
+      } else if (cmd === 'undo') {
+        undoLast();
+      } else if (cmd === 'reset') {
+        // reset scene
+        for (const [name, v] of objects) scene.remove(v.mesh);
+        objects.clear();
+        history.length = 0;
+        log('Scene reset');
+        refreshObjectList();
+      } else {
+        log('Unrecognized command — try one of the examples.');
+      }
+    } catch (err) {
+      console.error(err);
+      log('Error parsing command: ' + err.message);
+    } 
+
